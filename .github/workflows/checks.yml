@@ -39,12 +39,10 @@ jobs:
           else
             coverage run --branch --source=wstore manage.py test --noinput --nologcapture -v 2
           fi
-      - name: Coveralls Parallel
+      - name: Coveralls
         if: matrix.python-version == '3.9'
         continue-on-error: true
-        uses: AndreMiras/coveralls-python-action@develop
+        uses: coverallsapp/github-action@v2
         with:
-          github-token: ${{ secrets.github_token }}
-          base-path: src
-          parallel: false
-          debug: true
+          file: src/.coverage
+          format: python
