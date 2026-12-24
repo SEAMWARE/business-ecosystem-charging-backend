@@ -1,0 +1,120 @@
+name: Docker
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag of the image in the registry
+        required: true
+        type: string
+      push:
+        description: Publish the image after trying it
+        required: true
+        type: boolean
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+      REGISTRY_USERNAME:
+        required: false
+      REGISTRY_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+
+    env:
+      # The repository variable DOCKER_IMAGE names the image with its registry,
+      # e.g. quay.io/seamware/biz-ecosystem-charging-backend; without it the image is the one of Docker Hub
+      IMAGE: ${{ vars.DOCKER_IMAGE || 'fiware/biz-ecosystem-charging-backend' }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # The image is run before it is published
+      - name: Build the image to try it
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: bae-charging:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run the image
+        run: |
+          docker network create bae
+          docker run -d --name mongo --network bae mongo:6.0
+          # The server does not start until it subscribes to the customer bill events, so this stands in for TMForum
+          docker run -d --name tmforum --network bae python:3.9-slim python -c '
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class Hub(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.send_response(201)
+                  self.end_headers()
+          HTTPServer(("", 8080), Hub).serve_forever()'
+          docker run -d --name bae-charging --network bae -p 8006:8006 -e BAE_CB_MONGO_SERVER=mongo \
+            -e BAE_CB_CUSTOMER_BILL=http://tmforum:8080 bae-charging:ci
+          # Any HTTP answer means that the server is up
+          for attempt in $(seq 1 60); do
+            if curl --silent --max-time 5 --output /dev/null http://localhost:8006/; then
+              break
+            fi
+            if [ "$attempt" -eq 60 ]; then
+              echo "The server did not answer"
+              exit 1
+            fi
+            sleep 2
+          done
+          docker stop -t 30 bae-charging
+          test "$(docker inspect bae-charging --format '{{.State.ExitCode}}')" = "0"
+
+      - name: Logs of the container
+        if: failure()
+        run: docker logs bae-charging || true
+
+      # The registry is the first part of the name when it has a dot or a port; otherwise the image is on Docker Hub
+      - name: Registry of the image
+        id: registry
+        run: |
+          first="${IMAGE%%/*}"
+          case "$first" in
+            *.*|*:*|localhost) echo "host=$first" >> "$GITHUB_OUTPUT" ;;
+            *) echo "host=docker.io" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Login to the registry
+        if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ steps.registry.outputs.host }}
+          username: ${{ secrets.REGISTRY_USERNAME || secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.REGISTRY_TOKEN || secrets.DOCKERHUB_TOKEN }}
+
+      # Both architectures are built every time; they are published only when asked
+      - name: Build and push Docker
+        id: docker_build
+        uses: docker/build-push-action@v7
+        with:
+          platforms: linux/amd64,linux/arm64
+          context: .
+          file: ./docker/Dockerfile
+          tags: ${{ env.IMAGE }}:${{ inputs.tag }}
+          push: ${{ inputs.push }}
+          cache-from: type=gha
+
+      - name: Image digest
+        run: echo ${{ steps.docker_build.outputs.digest }}
